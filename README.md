@@ -5,7 +5,7 @@
 
 Zero-`cgo` Go bindings for [`oxipng`](https://github.com/oxipng/oxipng) powered by [`scarf`](https://github.com/ekesti/scarf).
 
-Losslessly optimizes PNG byte streams and encodes `*image.NRGBA` or raw RGBA8 buffers to compact PNGs (with parallel filter evaluation and optional Zopfli compression) using `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
+Losslessly optimizes PNG byte streams and encodes `*image.NRGBA` or raw RGBA8 buffers to compact PNGs (with parallel filter evaluation, custom PNG chunk allow/deny lists, optional Zopfli compression, and non-blocking `context.Context`-cancellable async optimization) using `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`).
 
 #### Usage
 
@@ -14,19 +14,35 @@ go get github.com/zerocgo/oxipng
 ```
 
 ```go
+// Losslessly optimize PNG bytes with balanced defaults:
 optimized, err := oxipng.Optimize(pngBytes, oxipng.DefaultOptions())
 if err != nil {
 	log.Fatal(err)
 }
 
-// Or encode a Go *image.NRGBA directly to a maximally optimized PNG:
-encoded, err := oxipng.EncodeNRGBA(img, oxipng.MaxOptions())
+// Keep only specific 4-byte ASCII PNG chunks (or strip specific ones with StripChunksStrip):
+opts := oxipng.DefaultOptions()
+opts.Strip = oxipng.StripChunksKeep{Value: []string{"iCCP", "sRGB"}}
+opts.UseZopfli = true
+
+// Non-blocking, context-cancellable optimization on a Rust worker thread:
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+zopfliPNG, err := oxipng.OptimizeContext(ctx, pngBytes, opts)
 if err != nil {
+	log.Fatal(err)
+}
+
+// Stream with io.Reader / io.Writer or encode *image.NRGBA directly:
+if err := oxipng.OptimizeReader(inFile, outFile, oxipng.DefaultOptions()); err != nil {
+	log.Fatal(err)
+}
+if err := oxipng.EncodeNRGBAWriter(outFile, img, oxipng.MaxOptions()); err != nil {
 	log.Fatal(err)
 }
 ```
 
-For zero-copy output backed by Rust memory, call `oxipng.OptimizeFromMemory(pngBytes, opts)` or `oxipng.OptimizeRgba(width, height, rgba, opts)` to receive a `*runtime.OwnedBytes` handle.
+For zero-copy output backed by Rust memory, call `oxipng.OptimizeFromMemory`, `oxipng.OptimizeFromMemoryAsync`, `oxipng.OptimizeRgba`, or `oxipng.OptimizeRgbaAsync` to receive a `*runtime.OwnedBytes` handle.
 
 ### License
 

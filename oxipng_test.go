@@ -2,6 +2,7 @@ package oxipng
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -9,25 +10,24 @@ import (
 	"image/color"
 	"image/png"
 	"os"
-	"path/filepath"
 	"testing"
 
 	scarf "github.com/ekesti/scarf/runtime"
 )
 
-func testLibPath(t testing.TB) string {
+func initTestLib(t testing.TB) {
 	t.Helper()
-	if p := os.Getenv("SCARF_TEST_LIB"); p != "" {
-		return p
+	if libPath := os.Getenv("SCARF_TEST_LIB"); libPath != "" {
+		if err := Init(scarf.WithPath(libPath)); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		return
 	}
-	return filepath.Join("target", "release", scarf.PlatformLibFilename(DefaultLibName))
-}
-
-func initDefaultForTest(t testing.TB) {
-	t.Helper()
-	SetDefaultOptions(scarf.WithPath(testLibPath(t)))
 	if err := Init(); err != nil {
-		t.Fatalf("Init: %v", err)
+		if os.Getenv("SCARF_REQUIRE_EMBEDDED") != "" {
+			t.Fatalf("Init (embedded): %v", err)
+		}
+		t.Skipf("SCARF_TEST_LIB not set and embedded library unavailable: %v", err)
 	}
 }
 
@@ -72,6 +72,32 @@ func assertImagesEqualRGBA(t *testing.T, want, got stdimage.Image) {
 	}
 }
 
+func makePNGChunk(name string, payload []byte) []byte {
+	var chunk bytes.Buffer
+	_ = binary.Write(&chunk, binary.BigEndian, uint32(len(payload)))
+	chunk.WriteString(name)
+	chunk.Write(payload)
+	crc := crc32.ChecksumIEEE(chunk.Bytes()[4:])
+	_ = binary.Write(&chunk, binary.BigEndian, crc)
+	return chunk.Bytes()
+}
+
+// injectAfterIHDR inserts a valid chunk immediately after IHDR (required for sRGB/iCCP).
+func injectAfterIHDR(t *testing.T, pngBytes []byte, name string, payload []byte) []byte {
+	t.Helper()
+	// PNG signature (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25).
+	const afterIHDR = 33
+	if len(pngBytes) < afterIHDR+12 {
+		t.Fatalf("png too short: %d", len(pngBytes))
+	}
+	chunk := makePNGChunk(name, payload)
+	out := make([]byte, 0, len(pngBytes)+len(chunk))
+	out = append(out, pngBytes[:afterIHDR]...)
+	out = append(out, chunk...)
+	out = append(out, pngBytes[afterIHDR:]...)
+	return out
+}
+
 // injectTextChunk inserts a valid ancillary tEXt chunk immediately before IEND.
 func injectTextChunk(t *testing.T, pngBytes []byte, keyword, text string) []byte {
 	t.Helper()
@@ -80,23 +106,34 @@ func injectTextChunk(t *testing.T, pngBytes []byte, keyword, text string) []byte
 		t.Fatalf("png too short: %d", len(pngBytes))
 	}
 	payload := append(append([]byte(keyword), 0), []byte(text)...)
-	var chunk bytes.Buffer
-	_ = binary.Write(&chunk, binary.BigEndian, uint32(len(payload)))
-	chunk.WriteString("tEXt")
-	chunk.Write(payload)
-	crc := crc32.ChecksumIEEE(chunk.Bytes()[4:])
-	_ = binary.Write(&chunk, binary.BigEndian, crc)
+	chunk := makePNGChunk("tEXt", payload)
 
 	split := len(pngBytes) - iendLen
-	out := make([]byte, 0, len(pngBytes)+chunk.Len())
+	out := make([]byte, 0, len(pngBytes)+len(chunk))
 	out = append(out, pngBytes[:split]...)
-	out = append(out, chunk.Bytes()...)
+	out = append(out, chunk...)
 	out = append(out, pngBytes[split:]...)
 	return out
 }
 
+func hasPNGChunk(pngBytes []byte, name string) bool {
+	if len(pngBytes) < 8 {
+		return false
+	}
+	pos := 8
+	for pos+12 <= len(pngBytes) {
+		length := int(binary.BigEndian.Uint32(pngBytes[pos : pos+4]))
+		chunkName := string(pngBytes[pos+4 : pos+8])
+		if chunkName == name {
+			return true
+		}
+		pos += 12 + length
+	}
+	return false
+}
+
 func TestOptimizeStdlibPNG(t *testing.T) {
-	initDefaultForTest(t)
+	initTestLib(t)
 
 	src := makeTestImage()
 	var stdBuf bytes.Buffer
@@ -132,7 +169,7 @@ func TestOptimizeStdlibPNG(t *testing.T) {
 }
 
 func TestEncodeNRGBAAndSubImage(t *testing.T) {
-	initDefaultForTest(t)
+	initTestLib(t)
 
 	src := makeTestImage()
 	encoded, err := EncodeNRGBA(src, MaxOptions())
@@ -160,7 +197,7 @@ func TestEncodeNRGBAAndSubImage(t *testing.T) {
 }
 
 func TestStripChunksAndZopfliAndInterlace(t *testing.T) {
-	initDefaultForTest(t)
+	initTestLib(t)
 
 	src := makeTestImage()
 	var buf bytes.Buffer
@@ -175,7 +212,7 @@ func TestStripChunksAndZopfliAndInterlace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Optimize keep chunks: %v", err)
 	}
-	if !bytes.Contains(kept, []byte("tEXt")) {
+	if !hasPNGChunk(kept, "tEXt") {
 		t.Fatalf("expected tEXt chunk to be preserved with StripChunksNone")
 	}
 
@@ -185,7 +222,7 @@ func TestStripChunksAndZopfliAndInterlace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Optimize strip all: %v", err)
 	}
-	if bytes.Contains(stripped, []byte("tEXt")) {
+	if hasPNGChunk(stripped, "tEXt") {
 		t.Fatalf("expected tEXt chunk to be removed with StripChunksAll")
 	}
 	if len(stripped) >= len(kept) {
@@ -228,8 +265,181 @@ func TestStripChunksAndZopfliAndInterlace(t *testing.T) {
 	assertImagesEqualRGBA(t, src, decodedUnlaced)
 }
 
+func TestStripChunksKeepAndStrip(t *testing.T) {
+	initTestLib(t)
+
+	src := makeTestImage()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	withSRGB := injectAfterIHDR(t, buf.Bytes(), "sRGB", []byte{0})
+	withBoth := injectTextChunk(t, withSRGB, "Author", "zerocgo")
+	if !hasPNGChunk(withBoth, "sRGB") || !hasPNGChunk(withBoth, "tEXt") {
+		t.Fatalf("expected fixture PNG to contain both sRGB and tEXt chunks")
+	}
+
+	// Keep only sRGB: sRGB stays, tEXt is stripped.
+	keepSRGB := DefaultOptions()
+	keepSRGB.Strip = StripChunksKeep{Value: []string{"sRGB"}}
+	outKeepSRGB, err := Optimize(withBoth, keepSRGB)
+	if err != nil {
+		t.Fatalf("Optimize StripChunksKeep(sRGB): %v", err)
+	}
+	if !hasPNGChunk(outKeepSRGB, "sRGB") {
+		t.Fatalf("expected sRGB chunk to be preserved with StripChunksKeep([sRGB])")
+	}
+	if hasPNGChunk(outKeepSRGB, "tEXt") {
+		t.Fatalf("expected tEXt chunk to be stripped with StripChunksKeep([sRGB])")
+	}
+
+	// Keep both sRGB and tEXt: both stay.
+	keepBoth := DefaultOptions()
+	keepBoth.Strip = StripChunksKeep{Value: []string{"sRGB", "tEXt"}}
+	outKeepBoth, err := Optimize(withBoth, keepBoth)
+	if err != nil {
+		t.Fatalf("Optimize StripChunksKeep(sRGB, tEXt): %v", err)
+	}
+	if !hasPNGChunk(outKeepBoth, "sRGB") || !hasPNGChunk(outKeepBoth, "tEXt") {
+		t.Fatalf("expected both sRGB and tEXt chunks to be preserved with StripChunksKeep([sRGB, tEXt])")
+	}
+
+	// Strip only tEXt: sRGB stays, tEXt is removed.
+	stripText := DefaultOptions()
+	stripText.Strip = StripChunksStrip{Value: []string{"tEXt"}}
+	outStripText, err := Optimize(withBoth, stripText)
+	if err != nil {
+		t.Fatalf("Optimize StripChunksStrip(tEXt): %v", err)
+	}
+	if !hasPNGChunk(outStripText, "sRGB") {
+		t.Fatalf("expected sRGB chunk to remain with StripChunksStrip([tEXt])")
+	}
+	if hasPNGChunk(outStripText, "tEXt") {
+		t.Fatalf("expected tEXt chunk to be removed with StripChunksStrip([tEXt])")
+	}
+
+	// Strip only sRGB: tEXt stays, sRGB is removed.
+	stripSRGB := DefaultOptions()
+	stripSRGB.Strip = StripChunksStrip{Value: []string{"sRGB"}}
+	outStripSRGB, err := Optimize(withBoth, stripSRGB)
+	if err != nil {
+		t.Fatalf("Optimize StripChunksStrip(sRGB): %v", err)
+	}
+	if hasPNGChunk(outStripSRGB, "sRGB") {
+		t.Fatalf("expected sRGB chunk to be removed with StripChunksStrip([sRGB])")
+	}
+	if !hasPNGChunk(outStripSRGB, "tEXt") {
+		t.Fatalf("expected tEXt chunk to remain with StripChunksStrip([sRGB])")
+	}
+}
+
+func TestAsyncOptimizeAndContext(t *testing.T) {
+	initTestLib(t)
+
+	src := makeTestImage()
+	var stdBuf bytes.Buffer
+	if err := png.Encode(&stdBuf, src); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	orig := stdBuf.Bytes()
+
+	syncOpt, err := Optimize(orig, DefaultOptions())
+	if err != nil {
+		t.Fatalf("Optimize: %v", err)
+	}
+
+	asyncOpt, err := OptimizeContext(context.Background(), orig, DefaultOptions())
+	if err != nil {
+		t.Fatalf("OptimizeContext: %v", err)
+	}
+	if !bytes.Equal(asyncOpt, syncOpt) {
+		t.Fatalf("OptimizeContext output differed from Optimize")
+	}
+
+	// OptimizeRgbaAsync matches OptimizeRgba.
+	syncRGBA, err := EncodeNRGBA(src, DefaultOptions())
+	if err != nil {
+		t.Fatalf("EncodeNRGBA: %v", err)
+	}
+	obRGBA, err := OptimizeRgbaAsync(
+		context.Background(),
+		uint32(src.Bounds().Dx()),
+		uint32(src.Bounds().Dy()),
+		src.Pix,
+		DefaultOptions(),
+	)
+	if err != nil {
+		t.Fatalf("OptimizeRgbaAsync: %v", err)
+	}
+	defer obRGBA.Close()
+	if !bytes.Equal(obRGBA.Bytes(), syncRGBA) {
+		t.Fatalf("OptimizeRgbaAsync output differed from EncodeNRGBA")
+	}
+
+	// Pre-canceled context returns context.Canceled immediately.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := OptimizeContext(canceledCtx, orig, DefaultOptions()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("OptimizeContext(canceled): got %v, want context.Canceled", err)
+	}
+	if _, err := OptimizeRgbaAsync(canceledCtx, 64, 64, src.Pix, DefaultOptions()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("OptimizeRgbaAsync(canceled): got %v, want context.Canceled", err)
+	}
+
+	// Async error propagation.
+	_, err = OptimizeContext(context.Background(), []byte("not a png"), DefaultOptions())
+	var optErr OxipngErrorOptimize
+	if !errors.As(err, &optErr) {
+		t.Fatalf("OptimizeContext(invalid): expected OxipngErrorOptimize, got %T (%v)", err, err)
+	}
+}
+
+func TestReaderAndWriterHelpers(t *testing.T) {
+	initTestLib(t)
+
+	src := makeTestImage()
+	var stdBuf bytes.Buffer
+	if err := png.Encode(&stdBuf, src); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	orig := stdBuf.Bytes()
+
+	wantOpt, err := Optimize(orig, DefaultOptions())
+	if err != nil {
+		t.Fatalf("Optimize: %v", err)
+	}
+
+	var readerOut bytes.Buffer
+	if err := OptimizeReader(bytes.NewReader(orig), &readerOut, DefaultOptions()); err != nil {
+		t.Fatalf("OptimizeReader: %v", err)
+	}
+	if !bytes.Equal(readerOut.Bytes(), wantOpt) {
+		t.Fatalf("OptimizeReader output differed from Optimize")
+	}
+
+	wantNRGBA, err := EncodeNRGBA(src, MaxOptions())
+	if err != nil {
+		t.Fatalf("EncodeNRGBA: %v", err)
+	}
+
+	var writerOut bytes.Buffer
+	if err := EncodeNRGBAWriter(&writerOut, src, MaxOptions()); err != nil {
+		t.Fatalf("EncodeNRGBAWriter: %v", err)
+	}
+	if !bytes.Equal(writerOut.Bytes(), wantNRGBA) {
+		t.Fatalf("EncodeNRGBAWriter output differed from EncodeNRGBA")
+	}
+
+	decoded, err := png.Decode(bytes.NewReader(writerOut.Bytes()))
+	if err != nil {
+		t.Fatalf("png.Decode EncodeNRGBAWriter: %v", err)
+	}
+	assertImagesEqualRGBA(t, src, decoded)
+}
+
 func TestErrors(t *testing.T) {
-	initDefaultForTest(t)
+	initTestLib(t)
 
 	// Invalid PNG returns OxipngErrorOptimize.
 	_, err := Optimize([]byte("not a valid png"), DefaultOptions())
@@ -247,6 +457,24 @@ func TestErrors(t *testing.T) {
 		t.Fatalf("expected OxipngErrorInvalidLevel{99}, got %T (%v)", err, err)
 	}
 
+	// Invalid chunk names return OxipngErrorInvalidChunk.
+	for _, badChunk := range []string{"BAD", "TOOLONG", "éab"} {
+		keepBad := DefaultOptions()
+		keepBad.Strip = StripChunksKeep{Value: []string{badChunk}}
+		_, err = Optimize([]byte{0x89, 'P', 'N', 'G'}, keepBad)
+		var chunkErr OxipngErrorInvalidChunk
+		if !errors.As(err, &chunkErr) || chunkErr.Value != badChunk {
+			t.Fatalf("Keep(%q): expected OxipngErrorInvalidChunk{%q}, got %T (%v)", badChunk, badChunk, err, err)
+		}
+
+		stripBad := DefaultOptions()
+		stripBad.Strip = StripChunksStrip{Value: []string{badChunk}}
+		_, err = Optimize([]byte{0x89, 'P', 'N', 'G'}, stripBad)
+		if !errors.As(err, &chunkErr) || chunkErr.Value != badChunk {
+			t.Fatalf("Strip(%q): expected OxipngErrorInvalidChunk{%q}, got %T (%v)", badChunk, badChunk, err, err)
+		}
+	}
+
 	// Invalid dimensions return OxipngErrorInvalidDimensions.
 	_, err = OptimizeRgba(0, 16, nil, DefaultOptions())
 	var dimErr OxipngErrorInvalidDimensions
@@ -257,6 +485,12 @@ func TestErrors(t *testing.T) {
 	_, err = EncodeNRGBA(nil, DefaultOptions())
 	if !errors.As(err, &dimErr) {
 		t.Fatalf("expected OxipngErrorInvalidDimensions for nil image, got %T (%v)", err, err)
+	}
+
+	var sink bytes.Buffer
+	err = EncodeNRGBAWriter(&sink, nil, DefaultOptions())
+	if !errors.As(err, &dimErr) {
+		t.Fatalf("expected OxipngErrorInvalidDimensions for EncodeNRGBAWriter(nil), got %T (%v)", err, err)
 	}
 
 	// Short RGBA buffer returns OxipngErrorBufferTooSmall.
