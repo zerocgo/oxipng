@@ -1,0 +1,18 @@
+[package]
+name = "zerocgo-oxipng"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "zerocgo_oxipng"
+
+[dependencies]
+oxipng.workspace = true
+scarf.workspace = true
+
+[lints]
+workspace = true
