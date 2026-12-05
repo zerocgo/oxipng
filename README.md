@@ -42,7 +42,7 @@ if err := oxipng.EncodeNRGBAWriter(outFile, img, oxipng.MaxOptions()); err != ni
 }
 ```
 
-For zero-copy output backed by Rust memory, call `oxipng.OptimizeFromMemory`, `oxipng.OptimizeFromMemoryAsync`, `oxipng.OptimizeRgba`, or `oxipng.OptimizeRgbaAsync` to receive a `*runtime.OwnedBytes` handle.
+For zero-copy output backed by Rust memory, call `oxipng.OptimizeFromMemory`, `oxipng.OptimizeFromMemoryAsync`, `oxipng.OptimizeRgba`, or `oxipng.OptimizeRgbaAsync` to receive a `*scarf.OwnedBytes` handle.
 
 ### License
 
