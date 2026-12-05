@@ -44,6 +44,16 @@ if err := oxipng.EncodeNRGBAWriter(outFile, img, oxipng.MaxOptions()); err != ni
 
 For zero-copy output backed by Rust memory, call `oxipng.OptimizeFromMemory`, `oxipng.OptimizeFromMemoryAsync`, `oxipng.OptimizeRgba`, or `oxipng.OptimizeRgbaAsync` to receive a `*scarf.OwnedBytes` handle.
 
+#### Benchmarks
+
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, 256x256 structured RGBA image, optimization level 2, release `cdylib` with `lto = "fat"`, reproducible via `just bench`):
+
+| Workload | Time/op | Go Heap Allocs |
+| --- | ---: | ---: |
+| `OptimizeRgba` 256x256 (level 2) | `4.77 ms` | `120 B` (`4 allocs`) |
+| `OptimizeFromMemory` 256x256 PNG (level 2) | `5.29 ms` | `134 B` (`4 allocs`) |
+| Go stdlib `image/png.Encode` 256x256 (baseline) | `3.19 ms` | `1.12 MB` (`25 allocs`) |
+
 ### License
 
 [MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️
